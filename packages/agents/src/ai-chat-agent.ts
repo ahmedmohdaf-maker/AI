@@ -1,14 +1,17 @@
 import type {
   UIMessage as ChatMessage,
   DynamicToolUIPart,
+  JSONSchema7,
   ProviderMetadata,
   ReasoningUIPart,
   StreamTextOnFinishCallback,
   TextUIPart,
+  Tool,
   ToolSet,
   ToolUIPart,
   UIMessageChunk
 } from "ai";
+import { tool, jsonSchema } from "ai";
 import {
   Agent,
   type AgentContext,
@@ -24,6 +27,75 @@ import {
 } from "./ai-types";
 import { autoTransformMessages } from "./ai-chat-v5-migration";
 import { nanoid } from "nanoid";
+
+/**
+ * Schema for a client-defined tool sent from the browser.
+ * These tools are executed on the client, not the server.
+ *
+ * Note: Uses `parameters` (JSONSchema7) rather than AI SDK's `inputSchema` (FlexibleSchema)
+ * because this is the wire format. Zod schemas cannot be serialized.
+ */
+export type ClientToolSchema = {
+  /** Unique name for the tool */
+  name: string;
+  /** Human-readable description of what the tool does */
+  description?: Tool["description"];
+  /** JSON Schema defining the tool's input parameters */
+  parameters?: JSONSchema7;
+};
+
+/**
+ * Options passed to the onChatMessage handler.
+ */
+export type OnChatMessageOptions = {
+  /** AbortSignal for cancelling the request */
+  abortSignal?: AbortSignal;
+  /**
+   * Tool schemas sent from the client for dynamic tool registration.
+   * These represent tools that will be executed on the client side.
+   * Use `createToolsFromClientSchemas()` to convert these to AI SDK tool format.
+   */
+  clientTools?: ClientToolSchema[];
+};
+
+/**
+ * Converts client tool schemas to AI SDK tool format.
+ *
+ * These tools have no `execute` function - when the AI model calls them,
+ * the tool call is sent back to the client for execution.
+ *
+ * @param clientTools - Array of tool schemas from the client
+ * @returns Record of AI SDK tools that can be spread into your tools object
+ */
+export function createToolsFromClientSchemas(
+  clientTools?: ClientToolSchema[]
+): ToolSet {
+  if (!clientTools || clientTools.length === 0) {
+    return {};
+  }
+
+  // Check for duplicate tool names
+  const seenNames = new Set<string>();
+  for (const t of clientTools) {
+    if (seenNames.has(t.name)) {
+      console.warn(
+        `[createToolsFromClientSchemas] Duplicate tool name "${t.name}" found. Later definitions will override earlier ones.`
+      );
+    }
+    seenNames.add(t.name);
+  }
+
+  return Object.fromEntries(
+    clientTools.map((t) => [
+      t.name,
+      tool({
+        description: t.description ?? "",
+        inputSchema: jsonSchema(t.parameters ?? { type: "object" })
+        // No execute function = tool call is sent back to client
+      })
+    ])
+  );
+}
 
 /** Number of chunks to buffer before flushing to SQLite */
 const CHUNK_BUFFER_SIZE = 10;
@@ -183,7 +255,11 @@ export class AIChatAgent<Env = unknown, State = unknown> extends Agent<
           data.init.method === "POST"
         ) {
           const { body } = data.init;
-          const { messages } = JSON.parse(body as string);
+          const parsed = JSON.parse(body as string);
+          const { messages, clientTools } = parsed as {
+            messages: ChatMessage[];
+            clientTools?: ClientToolSchema[];
+          };
 
           // Automatically transform any incoming messages
           const transformedMessages = autoTransformMessages(messages);
@@ -238,11 +314,14 @@ export class AIChatAgent<Env = unknown, State = unknown> extends Agent<
                       this.ctx
                     );
                   },
-                  abortSignal ? { abortSignal } : undefined
+                  {
+                    abortSignal,
+                    clientTools
+                  }
                 );
 
                 if (response) {
-                  await this._reply(data.id, response);
+                  await this._reply(data.id, response, [connection.id]);
                 } else {
                   console.warn(
                     `[AIChatAgent] onChatMessage returned no response for chatMessageId: ${chatMessageId}`
@@ -305,6 +384,13 @@ export class AIChatAgent<Env = unknown, State = unknown> extends Agent<
               this._activeRequestId
             );
           }
+          return;
+        }
+
+        // Handle client-side tool result
+        if (data.type === MessageType.CF_AGENT_TOOL_RESULT) {
+          const { toolCallId, toolName, output } = data;
+          this._applyToolResult(toolCallId, toolName, output);
           return;
         }
       }
@@ -596,14 +682,14 @@ export class AIChatAgent<Env = unknown, State = unknown> extends Agent<
   /**
    * Handle incoming chat messages and generate a response
    * @param onFinish Callback to be called when the response is finished
-   * @param options.signal A signal to pass to any child requests which can be used to cancel them
+   * @param options Options including abort signal and client-defined tools
    * @returns Response to send to the client or undefined
    */
   async onChatMessage(
     // biome-ignore lint/correctness/noUnusedFunctionParameters: overridden later
     onFinish: StreamTextOnFinishCallback<ToolSet>,
     // biome-ignore lint/correctness/noUnusedFunctionParameters: overridden later
-    options?: { abortSignal: AbortSignal | undefined }
+    options?: OnChatMessageOptions
   ): Promise<Response | undefined> {
     throw new Error(
       "recieved a chat message, override onChatMessage and return a Response to send to the client"
@@ -626,10 +712,17 @@ export class AIChatAgent<Env = unknown, State = unknown> extends Agent<
     messages: ChatMessage[],
     excludeBroadcastIds: string[] = []
   ) {
-    for (const message of messages) {
+    // Merge incoming messages with existing server state to preserve tool outputs.
+    // This is critical for client-side tools: the client sends messages without
+    // tool outputs, but the server has them via _applyToolResult.
+    const mergedMessages = this._mergeIncomingWithServerState(messages);
+
+    // Persist the merged messages
+    for (const message of mergedMessages) {
+      const messageToSave = this._resolveMessageForToolMerge(message);
       this.sql`
         insert into cf_ai_chat_agent_messages (id, message)
-        values (${message.id}, ${JSON.stringify(message)})
+        values (${messageToSave.id}, ${JSON.stringify(messageToSave)})
         on conflict(id) do update set message = excluded.message
       `;
     }
@@ -639,14 +732,220 @@ export class AIChatAgent<Env = unknown, State = unknown> extends Agent<
     this.messages = autoTransformMessages(persisted);
     this._broadcastChatMessage(
       {
-        messages: messages,
+        messages: mergedMessages,
         type: MessageType.CF_AGENT_CHAT_MESSAGES
       },
       excludeBroadcastIds
     );
   }
 
-  private async _reply(id: string, response: Response) {
+  /**
+   * Merges incoming messages with existing server state.
+   * This preserves tool outputs that the server has (via _applyToolResult)
+   * but the client doesn't have yet.
+   *
+   * @param incomingMessages - Messages from the client
+   * @returns Messages with server's tool outputs preserved
+   */
+  private _mergeIncomingWithServerState(
+    incomingMessages: ChatMessage[]
+  ): ChatMessage[] {
+    // Build a map of toolCallId -> output from existing server messages
+    const serverToolOutputs = new Map<string, unknown>();
+    for (const msg of this.messages) {
+      if (msg.role !== "assistant") continue;
+      for (const part of msg.parts) {
+        if (
+          "toolCallId" in part &&
+          "state" in part &&
+          part.state === "output-available" &&
+          "output" in part
+        ) {
+          serverToolOutputs.set(
+            part.toolCallId as string,
+            (part as { output: unknown }).output
+          );
+        }
+      }
+    }
+
+    // If server has no tool outputs, return incoming messages as-is
+    if (serverToolOutputs.size === 0) {
+      return incomingMessages;
+    }
+
+    // Merge server's tool outputs into incoming messages
+    return incomingMessages.map((msg) => {
+      if (msg.role !== "assistant") return msg;
+
+      let hasChanges = false;
+      const updatedParts = msg.parts.map((part) => {
+        // If this is a tool part in input-available state and server has the output
+        if (
+          "toolCallId" in part &&
+          "state" in part &&
+          part.state === "input-available" &&
+          serverToolOutputs.has(part.toolCallId as string)
+        ) {
+          hasChanges = true;
+          return {
+            ...part,
+            state: "output-available" as const,
+            output: serverToolOutputs.get(part.toolCallId as string)
+          };
+        }
+        return part;
+      }) as ChatMessage["parts"];
+
+      return hasChanges ? { ...msg, parts: updatedParts } : msg;
+    });
+  }
+
+  /**
+   * Resolves a message for persistence, handling tool result merging.
+   * If the message contains tool parts with output-available state, checks if there's
+   * an existing message with the same toolCallId that should be updated instead of
+   * creating a duplicate. This prevents the "Duplicate item found" error from OpenAI
+   * when client-side tool results arrive in a new request.
+   *
+   * @param message - The message to potentially merge
+   * @returns The message with the correct ID (either original or merged)
+   */
+  private _resolveMessageForToolMerge(message: ChatMessage): ChatMessage {
+    if (message.role !== "assistant") {
+      return message;
+    }
+
+    // Check if this message has tool parts with output-available state
+    for (const part of message.parts) {
+      if (
+        "toolCallId" in part &&
+        "state" in part &&
+        part.state === "output-available"
+      ) {
+        const toolCallId = part.toolCallId as string;
+
+        // Look for an existing message with this toolCallId in input-available state
+        const existingMessage = this._findMessageByToolCallId(toolCallId);
+        if (existingMessage && existingMessage.id !== message.id) {
+          // Found a match - merge by using the existing message's ID
+          // This ensures the SQL upsert updates the existing row
+          return {
+            ...message,
+            id: existingMessage.id
+          };
+        }
+      }
+    }
+
+    return message;
+  }
+
+  /**
+   * Finds an existing assistant message that contains a tool part with the given toolCallId.
+   * Used to detect when a tool result should update an existing message rather than
+   * creating a new one.
+   *
+   * @param toolCallId - The tool call ID to search for
+   * @returns The existing message if found, undefined otherwise
+   */
+  private _findMessageByToolCallId(
+    toolCallId: string
+  ): ChatMessage | undefined {
+    for (const msg of this.messages) {
+      if (msg.role !== "assistant") continue;
+
+      for (const part of msg.parts) {
+        if ("toolCallId" in part && part.toolCallId === toolCallId) {
+          return msg;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Applies a tool result to an existing assistant message.
+   * This is used when the client sends CF_AGENT_TOOL_RESULT for client-side tools.
+   * The server is the source of truth, so we update the message here and broadcast
+   * the update to all clients.
+   *
+   * @param toolCallId - The tool call ID this result is for
+   * @param toolName - The name of the tool
+   * @param output - The output from the tool execution
+   * @returns true if the result was applied, false if the message was not found
+   */
+  private _applyToolResult(
+    toolCallId: string,
+    _toolName: string,
+    output: unknown
+  ): boolean {
+    // Find the message with this tool call
+    const message = this._findMessageByToolCallId(toolCallId);
+    if (!message) {
+      console.warn(
+        `[AIChatAgent] _applyToolResult: No message found with toolCallId ${toolCallId}`
+      );
+      return false;
+    }
+
+    // Update the tool part with the output
+    let updated = false;
+    const updatedParts = message.parts.map((part) => {
+      if (
+        "toolCallId" in part &&
+        part.toolCallId === toolCallId &&
+        "state" in part &&
+        part.state === "input-available"
+      ) {
+        updated = true;
+        return {
+          ...part,
+          state: "output-available" as const,
+          output
+        };
+      }
+      return part;
+    }) as ChatMessage["parts"];
+
+    if (!updated) {
+      console.warn(
+        `[AIChatAgent] _applyToolResult: Tool part with toolCallId ${toolCallId} not in input-available state`
+      );
+      return false;
+    }
+
+    // Create the updated message
+    const updatedMessage: ChatMessage = {
+      ...message,
+      parts: updatedParts
+    };
+
+    // Persist the updated message
+    this.sql`
+      update cf_ai_chat_agent_messages 
+      set message = ${JSON.stringify(updatedMessage)}
+      where id = ${message.id}
+    `;
+
+    // Reload messages to update in-memory state
+    const persisted = this._loadMessagesFromDb();
+    this.messages = autoTransformMessages(persisted);
+
+    // Broadcast the update to all clients
+    this._broadcastChatMessage({
+      type: MessageType.CF_AGENT_MESSAGE_UPDATED,
+      message: updatedMessage
+    });
+
+    return true;
+  }
+
+  private async _reply(
+    id: string,
+    response: Response,
+    excludeBroadcastIds: string[] = []
+  ) {
     return this._tryCatchChat(async () => {
       if (!response.body) {
         // Send empty response if no body
@@ -1316,7 +1615,10 @@ export class AIChatAgent<Env = unknown, State = unknown> extends Agent<
       }
 
       if (message.parts.length > 0) {
-        await this.persistMessages([...this.messages, message]);
+        await this.persistMessages(
+          [...this.messages, message],
+          excludeBroadcastIds
+        );
       }
     });
   }
